@@ -6,12 +6,17 @@ body { font-family: system-ui, sans-serif; background: var(--bg); color: var(--f
 button { padding: 0.5rem 1.1rem; margin: 0.25rem 0.3rem 0.25rem 0; cursor: pointer; border: 1px solid var(--line); border-radius: 6px; background: var(--card); color: var(--fg); }
 button:disabled { opacity: 0.45; cursor: not-allowed; }
 .check { display: flex; align-items: center; gap: 0.4rem; font-size: 0.9rem; margin: 0.5rem 0 1rem; }
+.checks { display: flex; gap: 1.25rem; flex-wrap: wrap; }
+.narrow { width: 4.5rem; }
+select { padding: 0.25rem; }
 
 .bar { height: 12px; background: var(--line); border-radius: 6px; overflow: hidden; margin-top: 1rem; }
 #barFill { height: 100%; width: 0; background: var(--accent); transition: width 0.25s; }
-#progressText { margin: 0.4rem 0; font-size: 0.9rem; color: var(--muted); }
+#progressText { margin: 0.4rem 0; font-size: 0.9rem; color: var(--muted); white-space: pre-wrap; }
 #status { white-space: pre-wrap; color: var(--muted); }
 #status.error { color: var(--err); }
+#notes { white-space: pre-wrap; color: var(--muted); font-size: 0.9rem; }
+#splitInfo { color: var(--muted); font-size: 0.9rem; margin: 0.25rem 0; }
 
 #fileList { list-style: none; padding: 0; margin: 0.5rem 0 1rem; font-size: 0.88rem; max-height: 320px; overflow: auto; border: 1px solid var(--line); border-radius: 8px; }
 #fileList:empty { display: none; }
@@ -24,10 +29,5 @@ button:disabled { opacity: 0.45; cursor: not-allowed; }
 .pair { border: 1px solid var(--line); border-radius: 8px; margin: 0.4rem 0; background: var(--card); }
 .pair summary { cursor: pointer; padding: 0.5rem 0.75rem; font-size: 0.92rem; }
 .pair p { white-space: pre-wrap; margin: 0; padding: 0 0.75rem 0.75rem; font-size: 0.88rem; max-height: 320px; overflow: auto; }
+.pair .note { color: var(--err); font-size: 0.85rem; padding-bottom: 0.25rem; }
 .tag { display: inline-block; font-size: 0.7rem; font-weight: 600; padding: 0.05rem 0.5rem; border-radius: 4px; background: var(--accent); color: #fff; margin-right: 0.4rem; text-transform: uppercase; }
-.checks { display: flex; gap: 1.25rem; flex-wrap: wrap; }
-
-
-.narrow { width: 4.5rem; }
-#splitInfo { color: var(--muted); font-size: 0.9rem; margin: 0.25rem 0; }
-select { padding: 0.25rem; }
