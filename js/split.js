@@ -30,7 +30,7 @@ export function splitPairs(pairs, fraction, seed = 42) {
 
   const papers = new Set(pairs.map((p) => p.meta.paperId));
   const byPaper = papers.size >= 10;
-  const keyOf = (p) => (byPaper ? p.meta.paperId : `${p.meta.paperId}||${p.meta.section}`);
+  const keyOf = (p) => (byPaper ? p.meta.paperId : `${p.meta.paperId}||${p.meta.sectionIndex ?? p.meta.section}`);
 
   const groups = new Map();
   for (const p of pairs) {
