@@ -37,7 +37,7 @@ const q = (s) => String(s).replace(/"/g, "'");
 
 // ---------- sentence preparation ----------
 
-function splitSentences(paragraph) {
+export function splitSentences(paragraph) {
   const parts = paragraph.split(/(?<=[.!?])\s+(?=["“(\[]?[A-Z])/);
   const out = [];
   for (const p of parts) {
@@ -149,7 +149,7 @@ function reasonSplit(s) {
 // ctx = { title, label, paperId, schemaVersion, limits, seen }   (label '' = do not mention the section)
 
 export function sentencePairs(section, ctx) {
-  const { title, label, paperId, schemaVersion, limits: L, seen } = ctx;
+  const { title, label, paperId, schemaVersion, limits: L, seen, sectionLabel, sectionIndex } = ctx;
   const where = label ? ` (section "${q(label)}")` : '';
 
   const sentences = [];
@@ -169,7 +169,7 @@ export function sentencePairs(section, ctx) {
     out.push({
       input,
       output,
-      meta: { stage: 1, rule, section: section.title, paperId, schemaVersion },
+      meta: { stage: 1, rule, section: sectionLabel || section.title, sectionIndex, paperId, schemaVersion },
     });
     return true;
   };
