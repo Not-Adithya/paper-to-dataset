@@ -2,6 +2,8 @@ import { CONFIG } from './config.js';
 import { extractPdf } from './extract.js';
 import { cleanAndSection } from './clean.js';
 import { generateRulePairs } from './rules.js';
+import { cleanDataset } from './quality.js';
+import { balancePairs } from './balance.js';
 import { toJson, toJsonl } from './export.js';
 import { splitPairs } from './split.js';
 
@@ -12,6 +14,7 @@ const progressWrap = $('progressWrap');
 const barFill = $('barFill');
 const progressText = $('progressText');
 const statusEl = $('status');
+const notesEl = $('notes');
 const fileList = $('fileList');
 const dlTrain = $('dlTrain');
 const dlVal = $('dlVal');
@@ -22,12 +25,17 @@ const includeMeta = $('includeMeta');
 const preview = $('preview');
 const useSections = $('useSections');
 const useSentences = $('useSentences');
+const balanceOn = $('balanceOn');
 
 const PREVIEW_LIMIT = 20;   // mixed view
 const FILTER_LIMIT = 50;    // when one rule is selected
 const SENTENCE_RULES = new Set(['number', 'definition', 'reason']);
 
-let allPairs = [];
+let rawPairs = [];          // everything the rules produced
+let repairedSections = 0;
+let quality = { pairs: [], rejected: [], tally: {} };
+let balance = { pairs: [], trimmed: [], cap: null, median: null, perPaper: [] };
+let allPairs = [];          // final dataset = quality-checked and balanced
 let fileCount = 0;
 let stopRequested = false;
 let split = { train: [], validation: [], by: 'none' };
@@ -41,9 +49,9 @@ const filterSel = document.createElement('select');
 filterBar.appendChild(filterSel);
 preview.parentNode.insertBefore(filterBar, preview);
 
-function rebuildFilter(list) {
+function rebuildFilter() {
   const counts = {};
-  for (const p of list) counts[p.meta.rule] = (counts[p.meta.rule] || 0) + 1;
+  for (const p of allPairs) counts[p.meta.rule] = (counts[p.meta.rule] || 0) + 1;
   const prev = filterSel.value;
   filterSel.textContent = '';
   const opt = (value, text) => {
@@ -52,15 +60,17 @@ function rebuildFilter(list) {
     o.textContent = text;
     filterSel.appendChild(o);
   };
-  opt('mixed', `Mixed sample (${list.length} pairs total)`);
+  opt('mixed', `Mixed sample (${allPairs.length} pairs in the dataset)`);
   for (const rule of ['number', 'definition', 'reason', 'abbreviation', 'section', 'abstract']) {
     if (counts[rule]) opt(rule, `${rule} only (${counts[rule]})`);
   }
+  if (quality.rejected.length) opt('rejected', `REJECTED by quality checks (${quality.rejected.length})`);
+  if (balance.trimmed.length) opt('trimmed', `TRIMMED by balancing (${balance.trimmed.length})`);
   filterSel.value = [...filterSel.options].some((o) => o.value === prev) ? prev : 'mixed';
-  filterBar.hidden = !list.length;
+  filterBar.hidden = !rawPairs.length;
 }
 
-filterSel.addEventListener('change', () => renderPreview(allPairs));
+filterSel.addEventListener('change', renderPreview);
 
 // ---------- helpers ----------
 const fmt = (ms) => {
@@ -82,6 +92,27 @@ function download(name, text, mime) {
   a.click();
   a.remove();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+// ---------- quality + balance notes ----------
+function updateNotes() {
+  if (!rawPairs.length) { notesEl.textContent = ''; return; }
+  const rej = Object.entries(quality.tally).sort((a, b) => b[1] - a[1]);
+  let t = `Quality check: ${rawPairs.length} generated, ${quality.pairs.length} kept, ${quality.rejected.length} rejected` +
+    (repairedSections ? `, ${repairedSections} sections cleaned (debris, repeated text or cut-off fragments removed)` : '');
+  if (rej.length) t += `\n  Rejected: ${rej.map(([k, v]) => `${v}x ${k}`).join(', ')}`;
+
+  if (!balanceOn.checked) {
+    t += '\nBalance: off';
+  } else if (balance.cap === null) {
+    t += '\nBalance: not needed (fewer than 2 papers)';
+  } else if (!balance.trimmed.length) {
+    t += `\nBalance: every paper is within the cap of ${balance.cap} pairs (median ${balance.median})`;
+  } else {
+    const top = balance.perPaper.slice(0, 4).map((x) => `${x.paperId}: ${x.before} to ${x.after}`).join('; ');
+    t += `\nBalance: no paper may exceed ${balance.cap} pairs (median ${balance.median}). Trimmed ${balance.trimmed.length} pairs from ${balance.perPaper.length} paper(s) (${top}). Every section keeps its best pair first.`;
+  }
+  notesEl.textContent = t;
 }
 
 // ---------- train / validation split ----------
@@ -123,6 +154,25 @@ function saveFile(kind) {
 dlTrain.addEventListener('click', () => saveFile('train'));
 dlVal.addEventListener('click', () => saveFile('validation'));
 
+// ---------- finalize: quality checks, then balancing, then everything that depends on them ----------
+function applyBalance() {
+  balance = balanceOn.checked
+    ? balancePairs(quality.pairs, CONFIG.balance)
+    : { pairs: quality.pairs, trimmed: [], cap: null, median: null, perPaper: [] };
+  allPairs = balance.pairs;
+  rebuildFilter();
+  renderPreview();
+  updateSplit();
+  updateNotes();
+}
+
+function finalize() {
+  quality = cleanDataset(rawPairs, CONFIG.quality);
+  applyBalance();
+}
+
+balanceOn.addEventListener('change', () => { if (rawPairs.length) applyBalance(); });
+
 // ---------- preview ----------
 // Mixed view: up to 12 sentence-level pairs first, then fill with the rest
 function pickMixed(list) {
@@ -132,30 +182,51 @@ function pickMixed(list) {
   return [...sent.slice(0, nSent), ...rest.slice(0, PREVIEW_LIMIT - nSent)];
 }
 
-function renderPreview(list) {
+function renderPreview() {
   preview.textContent = '';
   const mode = filterSel.value || 'mixed';
-  const pool = mode === 'mixed' ? list : list.filter((p) => p.meta.rule === mode);
-  const shown = mode === 'mixed' ? pickMixed(list) : pool.slice(0, FILTER_LIMIT);
 
-  shown.forEach((p, i) => {
+  // items = { pair, tag, note }
+  let items;
+  let total;
+  if (mode === 'rejected') {
+    total = quality.rejected.length;
+    items = quality.rejected.slice(0, FILTER_LIMIT).map((x) => ({ pair: x.pair, tag: 'rejected', note: `Rejected because: ${x.reasons.join('; ')}` }));
+  } else if (mode === 'trimmed') {
+    total = balance.trimmed.length;
+    items = balance.trimmed.slice(0, FILTER_LIMIT).map((p) => ({ pair: p, tag: p.meta.rule, note: `Trimmed to balance ${p.meta.paperId}` }));
+  } else {
+    const pool = mode === 'mixed' ? allPairs : allPairs.filter((p) => p.meta.rule === mode);
+    total = pool.length;
+    const shown = mode === 'mixed' ? pickMixed(allPairs) : pool.slice(0, FILTER_LIMIT);
+    items = shown.map((p) => ({ pair: p, tag: p.meta.rule, note: '' }));
+  }
+
+  items.forEach(({ pair, tag, note }, i) => {
     const d = document.createElement('details');
     d.className = 'pair';
     d.open = i === 0;
     const s = document.createElement('summary');
-    const tag = document.createElement('span');
-    tag.className = 'tag';
-    tag.textContent = p.meta.rule;
-    s.append(tag, document.createTextNode(p.input));
+    const t = document.createElement('span');
+    t.className = 'tag';
+    t.textContent = tag;
+    s.append(t, document.createTextNode(pair.input));
+    d.appendChild(s);
+    if (note) {
+      const n = document.createElement('p');
+      n.className = 'note';
+      n.textContent = note;
+      d.appendChild(n);
+    }
     const out = document.createElement('p');
-    out.textContent = p.output;
-    d.append(s, out);
+    out.textContent = pair.output;
+    d.appendChild(out);
     preview.appendChild(d);
   });
 
-  if (pool.length > shown.length) {
+  if (total > items.length) {
     const more = document.createElement('p');
-    more.textContent = `Showing ${shown.length} of ${pool.length}${mode === 'mixed' ? '' : ' ' + mode} pairs. The download has all of them.`;
+    more.textContent = `Showing ${items.length} of ${total}. The download has all pairs in the dataset.`;
     preview.appendChild(more);
   }
 }
@@ -175,7 +246,7 @@ function setProgress(done, total, t0, label) {
   const elapsed = Date.now() - t0;
   const eta = done > 0 ? (elapsed / done) * (total - done) : null;
   progressText.textContent =
-    `File ${Math.min(done + 1, total)}/${total} (${pct}% done) | pairs so far: ${allPairs.length} | ` +
+    `File ${Math.min(done + 1, total)}/${total} (${pct}% done) | pairs so far: ${rawPairs.length} | ` +
     `elapsed ${fmt(elapsed)}${eta !== null ? ` | ETA ~${fmt(eta)}` : ''}` +
     (label ? `\n${label}` : '');
 }
@@ -192,6 +263,7 @@ async function processFile(file, opts) {
     pairs: res.pairs,
     pages: extracted.pages.length,
     byRule: res.stats.byRule,
+    repaired: res.stats.repaired,
     sections: cleaned.sections.length,
     mode: cleaned.debug.mode,
   };
@@ -201,6 +273,10 @@ async function runBatch(files) {
   const sec = useSections.checked;
   const opts = { abstract: sec, sections: sec, abbreviations: sec, sentences: useSentences.checked };
 
+  rawPairs = [];
+  repairedSections = 0;
+  quality = { pairs: [], rejected: [], tally: {} };
+  balance = { pairs: [], trimmed: [], cap: null, median: null, perPaper: [] };
   allPairs = [];
   fileCount = 0;
   stopRequested = false;
@@ -208,6 +284,7 @@ async function runBatch(files) {
   preview.textContent = '';
   filterBar.hidden = true;
   updateSplit();
+  updateNotes();
   setStatus('');
   progressWrap.hidden = false;
   fileInput.disabled = true;
@@ -226,7 +303,8 @@ async function runBatch(files) {
     const f0 = performance.now();
     try {
       const r = await processFile(file, opts);
-      allPairs.push(...r.pairs);
+      rawPairs.push(...r.pairs);
+      repairedSections += r.repaired;
       for (const [k, v] of Object.entries(r.byRule)) totals[k] = (totals[k] || 0) + v;
       ok++;
       const rules = Object.entries(r.byRule).map(([k, v]) => `${k} ${v}`).join(', ');
@@ -250,20 +328,16 @@ async function runBatch(files) {
   stopBtn.disabled = true;
   stopBtn.textContent = 'Stop';
 
+  if (rawPairs.length) finalize();
+
   const byRule = Object.entries(totals).map(([k, v]) => `${k}: ${v}`).join(' | ');
   setStatus(
     `${files.length} file${files.length === 1 ? '' : 's'} selected | ${done} processed: ${ok} ok, ${failed} failed` +
     (stopRequested ? `, ${files.length - done} skipped (stopped)` : '') +
-    ` | ${allPairs.length} pairs total | ${fmt(Date.now() - t0)}` +
-    (byRule ? `\nBy rule: ${byRule}` : ''),
+    ` | ${rawPairs.length} pairs generated, ${allPairs.length} in the final dataset | ${fmt(Date.now() - t0)}` +
+    (byRule ? `\nGenerated by rule: ${byRule}` : ''),
     ok === 0
   );
-
-  if (allPairs.length) {
-    rebuildFilter(allPairs);
-    renderPreview(allPairs);
-  }
-  updateSplit();
 }
 
 fileInput.addEventListener('change', () => {
