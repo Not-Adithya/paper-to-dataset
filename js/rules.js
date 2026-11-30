@@ -2,6 +2,8 @@
 // No AI. Outputs are always the paper's own text. Pure functions, no DOM.
 
 import { sentencePairs } from './sentences.js';
+import { repairAnswer, symbolRatio } from './quality.js';
+import { headingPlausible } from './clean.js';
 
 const STOP = new Set(['of', 'the', 'and', 'for', 'in', 'on', 'to', 'a', 'an', 'with', 'by']);
 
@@ -42,8 +44,9 @@ function tidySection(s) {
   return { ...s, text };
 }
 
-// Heading text that is safe to show inside a question
-const headingUsable = (h) => /^[A-Za-z][A-Za-z0-9 ,&:'()\/.-]{2,90}$/.test(stripNumber(h)) && !/=|\bsection no\b/i.test(h);
+// A heading is safe to show inside a question only if it reads like a real heading
+const headingUsable = (h) =>
+  /^[A-Za-z][A-Za-z0-9 ,&:'()\/.-]{2,90}$/.test(stripNumber(h)) && !/=|\bsection no\b/i.test(h) && headingPlausible(h);
 
 function classify(heading) {
   const t = stripNumber(heading);
@@ -74,7 +77,41 @@ function question(type, title, topic, generic) {
     case 'discussion':
       return `What conclusions, limitations and future work does the paper "${title}" discuss?`;
     default:
-      return `In the paper "${title}", explain the section on ${topic}.`;
+      return `What does the paper "${title}" say about ${topic}?`;
+  }
+}
+
+// First words of the answer, used to point at one specific passage
+function makeHook(text) {
+  const h = text.replace(/["“”]/g, "'").split(/\s+/).slice(0, 12).join(' ').replace(/[,;:.\s]+$/, '');
+  return h.length > 90 ? h.slice(0, 90).replace(/\s+\S*$/, '') : h;
+}
+
+// Build a question that is specific to this section and guaranteed not to be used already.
+// Tries, in order: the parent heading, the opening words of the passage, the heading number, a counter.
+function sectionQuestion({ type, title, heading, label, usable, generic, ancestor, answer, seen }) {
+  const hook = makeHook(answer);
+  const topic = label.replace(/^(?:results?|discussions?|evaluation)\s+(?:from|of|on|for)\s+/i, '');
+  const base = usable
+    ? question(type, title, topic, generic)
+    : `In the paper "${title}", what is discussed in the passage that begins "${hook}…"?`;
+  if (!seen.has(base)) return base;
+
+  const extend = (text, add) => `${text.slice(0, -1)}${add}${text.slice(-1)}`;
+  const num = (heading.match(/^\d+(?:\.\d+)*/) || [])[0];
+  const attempts = [];
+  if (ancestor && ancestor !== label) attempts.push((q) => extend(q, ` in the part titled "${ancestor}"`));
+  attempts.push((q) => extend(q, `, specifically the section that begins "${hook}…"`));
+  if (num) attempts.push((q) => extend(q, ` (section ${num})`));
+
+  let q = base;
+  for (const a of attempts) {
+    q = a(q);
+    if (!seen.has(q)) return q;
+  }
+  for (let n = 2; ; n++) {                      // last resort, always terminates
+    const c = extend(base, ` (occurrence ${n})`);
+    if (!seen.has(c)) return c;
   }
 }
 
@@ -94,13 +131,7 @@ export function clipText(text, max) {
   return cutAt >= max * 0.4 ? slice.slice(0, cutAt + 1) : slice.replace(/\s+\S*$/, '');
 }
 
-// Share of characters that are neither letters, digits, spaces nor ordinary punctuation
-export function symbolRatio(t) {
-  const bad = (t.match(/[^A-Za-z0-9\s.,;:'"()%\/\-–—’“”?!+°μ±×−]/g) || []).length;
-  return bad / Math.max(1, t.length);
-}
-
-const sentenceCount = (t) => (t.match(/[a-z]{2,}[.!?]["”’)\]]?(?:\s|$)/g) || []).length;
+const sentenceCount = (t) => (t.match(/[A-Za-z0-9)\]][.!?]["”’)\]]?(?:\s|$)/g) || []).length;
 
 // ---------- abbreviations ----------
 
@@ -141,7 +172,7 @@ function findAbbreviations(text) {
     }
     if (!long) continue;
 
-    const sentence = sentenceAt(text, m.index);
+    const sentence = sentenceAt(text, m.index).replace(/\s*\[\d+(?:\s*[,–-]\s*\d+)*\]/g, '').replace(/\s+([,.;:])/g, '$1').trim();
     if (sentence.length < 40 || sentence.length > 600) continue;
     if (symbolRatio(sentence) > 0.03) continue;
     found.push({ abbr, letters, long, sentence });
@@ -160,26 +191,44 @@ export function generateRulePairs(cleaned, cfg, opts = {}) {
   const seenAbbr = new Set();
   const seenInputs = new Set();
   const stack = [];
+  let repaired = 0;
+  let index = 0;
 
-  const make = (rule, section, input, output) => ({
-    input,
-    output,
-    meta: { stage: 1, rule, section, paperId: cleaned.paperId, schemaVersion: cfg.schemaVersion },
-  });
+  const make = (rule, section, sectionIndex, input, output) => {
+    seenInputs.add(input);
+    return {
+      input,
+      output,
+      meta: { stage: 1, rule, section, sectionIndex, paperId: cleaned.paperId, schemaVersion: cfg.schemaVersion },
+    };
+  };
 
   for (const raw of cleaned.sections) {
+    index++;
     if (SKIP_SECTION.test(stripNumber(raw.title))) { skipped.push(`${raw.title} (not technical content)`); continue; }
-    const s = tidySection(raw);
-    if (!s) { skipped.push(`${raw.title} (front matter)`); continue; }
+    const tidy = tidySection(raw);
+    if (!tidy) { skipped.push(`${raw.title} (front matter)`); continue; }
+
+    // remove debris, repeated text and cut-off fragments before anything is built from this section
+    const fixed = repairAnswer(tidy.text);
+    if (fixed.changed) repaired++;
+    const s = { ...tidy, text: fixed.text };
+    if (s.text.length < 100) { skipped.push(`${raw.title} (nothing left after cleanup)`); continue; }
+
+    const usable = headingUsable(s.title);
+    const label = usable ? prettyHeading(s.title) : '';
+    const sectionName = usable ? s.title.slice(0, 100) : 'unlabeled';
 
     while (stack.length && stack[stack.length - 1].level >= s.level) stack.pop();
     const own = classify(s.title);
     const parentType = stack.length ? stack[stack.length - 1].type : 'default';
     const type = own || parentType;
-    stack.push({ level: s.level, type });
+    const ancestor = [...stack].reverse().find((a) => a.label)?.label || '';
+    stack.push({ level: s.level, type, label });
 
     if (own === 'abstract') {
-      if (o.abstract) pairs.push(make('abstract', s.title, `Summarize the paper "${title}".`, clipText(s.text, r.maxOutputChars)));
+      const q = `Summarize the paper "${title}".`;
+      if (o.abstract && !seenInputs.has(q)) pairs.push(make('abstract', sectionName, index, q, clipText(s.text, r.maxOutputChars)));
     } else if (o.sections) {
       const answer = clipText(s.text, r.maxOutputChars);
       if (answer.length < r.minSectionChars) {
@@ -187,14 +236,9 @@ export function generateRulePairs(cleaned, cfg, opts = {}) {
       } else if (symbolRatio(answer) > r.maxSymbolRatio || sentenceCount(answer) < 2) {
         skipped.push(`${s.title} (equations or garbled text)`);
       } else {
-        const pretty = prettyHeading(s.title);
-        const topic = pretty.replace(/^(?:results?|discussions?|evaluation)\s+(?:from|of|on|for)\s+/i, '');
         const generic = GENERIC.has(stripNumber(s.title).toLowerCase());
-        // a heading that is not safe to show in a question becomes a generic question
-        const q = headingUsable(s.title)
-          ? question(type, title, topic, generic)
-          : question(type === 'default' ? 'method' : type, title, '', true);
-        pairs.push(make('section', s.title, q, answer));
+        const q = sectionQuestion({ type, title, heading: s.title, label, usable, generic, ancestor, answer, seen: seenInputs });
+        pairs.push(make('section', sectionName, index, q, answer));
       }
     }
 
@@ -202,19 +246,18 @@ export function generateRulePairs(cleaned, cfg, opts = {}) {
       for (const a of findAbbreviations(s.text)) {
         if (seenAbbr.has(a.letters)) continue;
         seenAbbr.add(a.letters);
-        pairs.push(make(
-          'abbreviation',
-          s.title,
-          `In the paper "${title}", what does ${a.abbr} stand for?`,
-          `${a.abbr} stands for ${a.long}. In the paper: ${a.sentence}`
-        ));
+        const q = `In the paper "${title}", what does ${a.abbr} stand for?`;
+        if (seenInputs.has(q)) continue;
+        pairs.push(make('abbreviation', sectionName, index, q, `${a.abbr} stands for ${a.long}. In the paper: ${a.sentence}`));
       }
     }
 
     if (o.sentences) {
       pairs.push(...sentencePairs(s, {
         title,
-        label: headingUsable(s.title) ? prettyHeading(s.title) : '',
+        label,
+        sectionLabel: sectionName,
+        sectionIndex: index,
         paperId: cleaned.paperId,
         schemaVersion: cfg.schemaVersion,
         limits: cfg.sentences,
@@ -225,5 +268,5 @@ export function generateRulePairs(cleaned, cfg, opts = {}) {
 
   const byRule = {};
   for (const p of pairs) byRule[p.meta.rule] = (byRule[p.meta.rule] || 0) + 1;
-  return { pairs, skipped, stats: { total: pairs.length, byRule } };
+  return { pairs, skipped, stats: { total: pairs.length, byRule, repaired } };
 }
