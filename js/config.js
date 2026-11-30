@@ -16,6 +16,21 @@ export const CONFIG = {
     maxReasonPerSection: 3,
   },
 
+  quality: {
+    minQuestionChars: 15,
+    maxQuestionChars: 700,
+    minAnswerChars: 20,          // short answers (definition, number, reason, abbreviation)
+    minSectionAnswerChars: 200,  // section and abstract answers
+    maxAnswerChars: 3500,
+    maxSymbolRatio: 0.04,
+    maxDigitRatio: 0.3,
+  },
+
+  balance: {
+    factor: 2,        // one paper may have at most this many times the median pairs per paper...
+    minPerPaper: 30,  // ...but never fewer than this
+  },
+
   clean: {
     smallFontRatio: 0.8,
     headingRatio: 1.17,
