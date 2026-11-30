@@ -62,6 +62,24 @@ function looksLikeMath(text) {
   return text.length >= 4 && letterRatio(text) < 0.4;
 }
 
+// Lines that look like headings but are really affiliations, journal headers, author lists or sentences
+const NOT_HEADING_WORDS = /\b(?:universit(?:y|ies|é|ät)|department|dept|institute|institut|laborator(?:y|ies)|faculty|college|school of|hospital|academy|corresponding|correspondence|e-?mail|licensee|copyright|received|revised|accepted|published|doi|issn|isbn|proceedings|conference|journal|keywords?|affiliations?|orcid)\b/i;
+const NOT_HEADING_CHARS = /[@©]|https?:|www\./i;
+
+export function headingPlausible(text) {
+  const t = String(text).trim();
+  if (t.length < 2 || t.length > 100) return false;
+  if (NOT_HEADING_CHARS.test(t) || NOT_HEADING_WORDS.test(t)) return false;
+  if (/\b(?:19|20)\d{2}\b/.test(t)) return false;                 // years: journal headers, citations
+  const words = t.split(/\s+/);
+  if (words.length > 12) return false;
+  if ((t.match(/,/g) || []).length >= 2) return false;               // author and affiliation lists
+  if (/[.!?]$/.test(t) && words.length > 5) return false;            // a sentence, not a heading
+  const core = t.replace(/^\d+(?:\.\d+)*\.?\s*/, '');
+  const digits = (core.match(/\d/g) || []).length;
+  return digits / Math.max(1, core.length) <= 0.25;
+}
+
 function headingOk(text) {
   if (HEADING_BAD.test(text)) return false;
   const core = text.replace(/^\d+(?:\.\d+)*\.?\s*/, '');
@@ -287,7 +305,7 @@ function walk(kept, ctx, loose) {
   const { headingMin, titleMin, firstPage, cfg, medianGap } = ctx;
   const titleLines = [];
   const sections = [];
-  let current = { heading: null, lines: [] }; // heading null = front matter
+  let current = { heading: null, lines: [], merged: 0 }; // heading null = front matter
   let seenReal = false;
   let stoppedAt = null;
 
@@ -296,7 +314,7 @@ function walk(kept, ctx, loose) {
     const big = l.fontSize >= headingMin;
     const numbered = NUMBERED.test(txt);
     const known = KNOWN.test(txt);
-    const ok = headingOk(txt);
+    const ok = headingOk(txt) && headingPlausible(txt);
 
     // Title: very large text on page 1, before any section
     if (!seenReal && l.page === firstPage && l.fontSize >= titleMin) {
@@ -306,8 +324,10 @@ function walk(kept, ctx, loose) {
 
     // Second line of a wrapped heading
     if (big && ok && current.heading !== null && current.lines.length === 0 &&
-        !numbered && !known && txt.length <= cfg.maxHeadingChars) {
+        !numbered && !known && current.merged < 2 &&
+        current.heading.split(' ').length + txt.split(' ').length <= 14) {
       current.heading += ' ' + txt;
+      current.merged++;
       continue;
     }
 
@@ -323,7 +343,7 @@ function walk(kept, ctx, loose) {
         current = null;
         break;
       }
-      current = { heading: txt, lines: [] };
+      current = { heading: txt, lines: [], merged: 0 };
       seenReal = true;
       continue;
     }
