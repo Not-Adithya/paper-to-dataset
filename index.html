@@ -10,8 +10,9 @@
   <h1>Paper to Dataset</h1>
 
   <div class="checks">
-    <label class="check"><input type="checkbox" id="useSections" checked> Section pairs (long answers)</label>
-    <label class="check"><input type="checkbox" id="useSentences" checked> Sentence pairs (short, specific)</label>
+    <label class="check"><input type="checkbox" id="useSections" checked> Section answers (short answer, then more detail)</label>
+    <label class="check"><input type="checkbox" id="useFacts" checked> Fact pairs (what / why / consequence / quantity / abbreviation)</label>
+    <label class="check"><input type="checkbox" id="useThreads" checked> Follow-up conversations</label>
     <label class="check"><input type="checkbox" id="balanceOn" checked> Balance papers (stop one paper dominating)</label>
   </div>
 
@@ -28,14 +29,21 @@
   <p id="notes"></p>
 
   <div class="checks">
-    <label class="check">Validation share (%)
-      <input type="number" id="valPercent" value="10" min="0" max="50" step="1" class="narrow">
+    <label class="check">Data format
+      <select id="dataFormat">
+        <option value="io">Input / Output</option>
+        <option value="alpaca">Alpaca (instruction / input / output)</option>
+        <option value="chat">Chat messages (multi-turn)</option>
+      </select>
     </label>
-    <label class="check">Format
+    <label class="check">File
       <select id="fileFormat">
         <option value="json">JSON</option>
         <option value="jsonl">JSONL</option>
       </select>
+    </label>
+    <label class="check">Validation share (%)
+      <input type="number" id="valPercent" value="10" min="0" max="50" step="1" class="narrow">
     </label>
     <label class="check"><input type="checkbox" id="includeMeta"> Include metadata (source paper, rule, section)</label>
   </div>
