@@ -116,7 +116,7 @@ function repeatedPhrases(text) {
 }
 
 // Does the answer plausibly belong to the question? Deliberately lenient: only obvious mismatches fail.
-function sectionMismatch(input, output, section) {
+function sectionMismatch(input, output, section, lead) {
   const q = input.toLowerCase();
   const a = output.toLowerCase();
 
@@ -124,6 +124,7 @@ function sectionMismatch(input, output, section) {
   if (hook && !norm(output).toLowerCase().startsWith(norm(hook[1]).toLowerCase().slice(0, 40))) {
     return 'answer does not match the quoted passage';
   }
+  if (lead) return null;                                   // a lead answer is only the opening of the section
   if (/key contributions/.test(q) && !/contribut|propos|novel|present|introduc|develop|demonstrat|show/.test(a)) return 'not a contributions text';
   if (/describe the dataset/.test(q) && !/\b(?:data|dataset|corpus|samples?|collected|recorded|measurements?|specimens?|images?|subjects)\b/.test(a)) return 'not a dataset text';
   if (/what results does/.test(q) && !(/\d/.test(a) || /result|show|achiev|accura|perform|error|improv|observ|found|higher|lower|compar/.test(a))) return 'not a results text';
@@ -142,14 +143,19 @@ export function checkPair(p, cfg) {
   const { input, output } = p;
   const meta = p.meta || {};
   const rule = meta.rule;
+  const history = Array.isArray(p.history) ? p.history : [];
   if (typeof input !== 'string' || typeof output !== 'string' || !input.trim() || !output.trim()) return ['empty field'];
 
   const r = [];
+  const follow = rule === 'followup';
   const isLong = rule === 'section' || rule === 'abstract';
 
-  if (input.length < cfg.minQuestionChars) r.push('question too short');
+  if (!follow && input.length < cfg.minQuestionChars) r.push('question too short');
   if (input.length > cfg.maxQuestionChars) r.push('question too long');
-  if (output.length < (isLong ? cfg.minSectionAnswerChars : cfg.minAnswerChars)) r.push('answer too short');
+  const minLen = follow
+    ? (meta.followup === 'abbr' ? cfg.minAbbrFollowChars : cfg.minChars.followup)
+    : (cfg.minChars[rule] ?? 40);
+  if (output.length < minLen) r.push('answer too short');
   if (output.length > cfg.maxAnswerChars) r.push('answer too long');
   if (/[\uFFFD\u0000]/.test(input + output)) r.push('bad characters');
   if (/\b(?:undefined|NaN)\b|\[object/.test(input)) r.push('placeholder in question');
@@ -161,34 +167,40 @@ export function checkPair(p, cfg) {
   const dq = debrisReason(input.replace(/"[^"]*"/g, ''));
   if (dq) r.push(`debris in question (${dq})`);
 
-  if (rule !== 'number' && symbolRatio(output) > (isLong ? cfg.maxSymbolRatio : 0.03)) r.push('garbled symbols');
-  if (rule !== 'number') {
+  if (symbolRatio(output) > cfg.maxSymbolRatio) r.push('garbled symbols');
+  if (rule !== 'quantity') {
     const digits = (output.match(/\d/g) || []).length;
     if (digits / output.length > cfg.maxDigitRatio) r.push('mostly numbers');
   }
   if (isLong && output.length > 400 && repeatedPhrases(output) >= 2) r.push('duplicated text');
 
-  // question/answer consistency, per rule
-  if (rule === 'number') {
-    const m = input.match(/:\n"([\s\S]*)"$/);
-    const o = output.match(/^(.+?)\. Full sentence: ([\s\S]+)$/);
-    if (!m || !o || (m[1].match(/____/g) || []).length !== 1) {
-      r.push('number pair malformed');
-    } else if (norm(m[1].replace('____', o[1])) !== norm(o[2])) {
-      r.push('number answer does not fit the blank');
-    }
-  } else if (rule === 'definition') {
-    const m = input.match(/what (?:is|are) (.+)\?$/);
-    const idx = m ? output.toLowerCase().indexOf(m[1].toLowerCase()) : -1;
-    if (idx < 0 || idx > 6) r.push('definition subject not in answer');
-  } else if (rule === 'reason') {
-    if (!/^(?:Because|Due to|In order to|So that)\b/.test(output)) r.push('reason answer malformed');
-    if (input.includes(output.slice(0, 40))) r.push('answer repeats the question');
+  // question/answer consistency, per pair type
+  if (rule === 'what') {
+    const m = input.match(/^What (?:is|are) (.+)\?$/);
+    if (!m || !output.toLowerCase().startsWith(m[1].toLowerCase())) r.push('definition subject not at the start of the answer');
+  } else if (rule === 'consequence') {
+    if (!/\b(?:As a result|Consequently|Therefore|Thus|Hence)\b/.test(output)) r.push('consequence answer has no consequence');
+  } else if (rule === 'why') {
+    if (!/\b(?:because|due to)\b/i.test(output)) r.push('why answer gives no reason');
+  } else if (rule === 'quantity') {
+    if (!/\d/.test(output)) r.push('quantity answer has no number');
+    if (/(?<![\w-])\d+(?:\.\d+)?(?![\w-])/.test(input)) r.push('quantity question contains the number');   // "selenium-75" is a name, not a leaked answer
   } else if (rule === 'abbreviation') {
-    const m = input.match(/what does (\S+) stand for\?$/);
+    const m = input.match(/^What does (\S+) stand for\?$/);
     if (!m || !output.startsWith(`${m[1]} stands for `)) r.push('abbreviation mismatch');
+  } else if (follow) {
+    if (!history.length) {
+      r.push('follow-up without history');
+    } else if (meta.followup === 'abbr') {
+      if (!/^[A-Za-z0-9-]+ stands for /.test(output)) r.push('abbreviation mismatch');
+    } else {
+      const k = key(output);
+      const earlier = history.filter((m) => m.role === 'assistant').map((m) => key(m.content));
+      if (earlier.some((x) => x === k || x.includes(k))) r.push('repeats an earlier answer');
+      if (meta.followup === 'why' && !/\b(?:because|due to)\b/i.test(output)) r.push('why answer gives no reason');
+    }
   } else if (isLong) {
-    const why = sectionMismatch(input, output, meta.section);
+    const why = sectionMismatch(input, output, meta.section, meta.turns > 1);
     if (why) r.push(why);
   }
   return r;
@@ -200,16 +212,19 @@ export function cleanDataset(pairs, cfg) {
   const kept = [];
   const rejected = [];
   const tally = {};
-  const byInput = new Map();
+  const byQuestion = new Map();
   const seenAnswers = new Set();
+  const broken = new Set();                       // conversations with a rejected turn: later turns cannot stand alone
+  const convKey = (p) => JSON.stringify((p.history || []).map((m) => m.content)) + '||' + p.input;
 
   for (const p of pairs) {
-    const reasons = checkPair(p, cfg);
+    const tid = p.meta && p.meta.threadId;
+    const reasons = tid && broken.has(tid) ? ['earlier turn rejected'] : checkPair(p, cfg);
     const isLong = p.meta && (p.meta.rule === 'section' || p.meta.rule === 'abstract');
     const answerKey = isLong ? `${p.meta.paperId}||${key(p.output)}` : null;
 
     if (!reasons.length) {
-      const prev = byInput.get(p.input);
+      const prev = byQuestion.get(convKey(p));
       if (prev) reasons.push(prev.output === p.output ? 'duplicate pair' : 'same question, different answer');
       else if (answerKey && seenAnswers.has(answerKey)) reasons.push('duplicate answer');
     }
@@ -217,9 +232,10 @@ export function cleanDataset(pairs, cfg) {
     if (reasons.length) {
       rejected.push({ pair: p, reasons });
       for (const x of reasons) tally[x] = (tally[x] || 0) + 1;
+      if (tid) broken.add(tid);
     } else {
       kept.push(p);
-      byInput.set(p.input, p);
+      byQuestion.set(convKey(p), p);
       if (answerKey) seenAnswers.add(answerKey);
     }
   }
