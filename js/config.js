@@ -1,29 +1,38 @@
 export const CONFIG = {
-  schemaVersion: 2,
+  schemaVersion: 3,
 
   rules: {
-    minSectionChars: 300,    // sections shorter than this get no pair
-    maxOutputChars: 3000,    // a section answer is clipped to this length (first part only)
-    maxSymbolRatio: 0.03,    // sections with more equation/symbol junk than this are skipped
+    abstractMaxChars: 2000,   // the abstract answer is clipped to this length (at a sentence end)
+    maxSymbolRatio: 0.03,
   },
 
-  sentences: {
-    minChars: 50,
-    maxChars: 350,
-    minWords: 8,
-    maxNumberPerSection: 2,
-    maxDefinitionPerSection: 4,
-    maxReasonPerSection: 3,
+  // section answers and follow-up conversations
+  threads: {
+    leadSentences: 2,         // first answer: this many sentences...
+    leadMaxChars: 450,        // ...unless that is longer than this
+    batchSentences: 3,        // each "tell me more" answer
+    batchMaxChars: 700,
+    maxTurns: 4,              // at most this many answers per conversation
+    tailMaxChars: 300,        // a short tail joins the last answer instead of being lost
+    minLeadChars: 120,        // a section is skipped if its first answer is shorter than this
+    minFollowChars: 80,       // a follow-up answer shorter than this is merged into one richer answer
+  },
+
+  // fact pairs per section (definitions and abbreviations are not capped)
+  facts: {
+    why: 3,
+    quantity: 2,
   },
 
   quality: {
     minQuestionChars: 15,
     maxQuestionChars: 700,
-    minAnswerChars: 20,          // short answers (definition, number, reason, abbreviation)
-    minSectionAnswerChars: 200,  // section and abstract answers
     maxAnswerChars: 3500,
     maxSymbolRatio: 0.04,
     maxDigitRatio: 0.3,
+    // shortest allowed answer, by pair type
+    minChars: { abstract: 200, section: 120, followup: 60, abbreviation: 40, what: 60, consequence: 80, why: 40, quantity: 40 },
+    minAbbrFollowChars: 15,
   },
 
   balance: {
