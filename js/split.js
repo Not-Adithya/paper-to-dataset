@@ -59,11 +59,24 @@ export function splitPairs(pairs, fraction, seed = 42) {
     };
   }
 
-  // fallback: one giant group, so split pair by pair
-  const idx = new Set(shuffle(pairs.map((_, i) => i), rand).slice(0, target));
+  // fallback: one giant group, so split conversation by conversation (a conversation never straddles both files)
+  const convs = new Map();
+  pairs.forEach((p, i) => {
+    const k = p.meta.threadId || `single:${i}`;
+    if (!convs.has(k)) convs.set(k, []);
+    convs.get(k).push(p);
+  });
+  const val = new Set();
+  let taken = 0;
+  for (const k of shuffle([...convs.keys()], rand)) {
+    if (taken >= target || val.size >= convs.size - 1) break;
+    val.add(k);
+    taken += convs.get(k).length;
+  }
+  const inVal = (p, i) => val.has(p.meta.threadId || `single:${i}`);
   return {
-    train: pairs.filter((_, i) => !idx.has(i)),
-    validation: pairs.filter((_, i) => idx.has(i)),
-    by: 'pair',
+    train: pairs.filter((p, i) => !inVal(p, i)),
+    validation: pairs.filter((p, i) => inVal(p, i)),
+    by: 'conversation',
   };
 }
