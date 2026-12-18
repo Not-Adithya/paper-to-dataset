@@ -1,9 +1,13 @@
 // Dataset balance: stop one paper from dominating. Pure functions, no DOM.
-// A paper above the cap is thinned section by section: every section keeps its best pair first,
-// then second-best pairs are added round by round until the cap is reached, so nothing is cut wholesale.
+//
+// A paper above the cap is thinned so that breadth and depth shrink together:
+//   priority of a turn = (its conversation's position within its section) + (its turn number - 1)
+// so every section's opening answer survives first, then second conversations and first follow-ups, and the
+// deepest "tell me more" turns are trimmed last. A turn always has a smaller priority number than the turn after
+// it, so a follow-up can never be kept without the turns before it.
 
-// Which pair types survive trimming first: sharp, reliable ones before fill-in-the-blank numbers
-const RANK = { abstract: 0, section: 1, abbreviation: 2, reason: 3, definition: 4, number: 5 };
+// Which conversation type comes first inside a section: broad answer, then sharp facts
+const RANK = { abstract: 0, section: 1, abbreviation: 2, consequence: 3, why: 3, what: 4, quantity: 5 };
 
 function median(nums) {
   const a = [...nums].sort((x, y) => x - y);
@@ -32,29 +36,50 @@ export function balancePairs(pairs, cfg) {
       continue;
     }
 
+    // conversations (a single pair is a conversation of one turn), grouped by section
+    const convs = new Map();
+    list.forEach((p, i) => {
+      const k = p.meta.threadId || `single:${i}`;
+      if (!convs.has(k)) convs.set(k, []);
+      convs.get(k).push(p);
+    });
     const sections = new Map();
-    for (const p of list) {
-      const k = p.meta.sectionIndex ?? p.meta.section;
+    for (const c of convs.values()) {
+      const k = c[0].meta.sectionIndex ?? c[0].meta.section;
       if (!sections.has(k)) sections.set(k, []);
-      sections.get(k).push(p);
+      sections.get(k).push(c);
     }
-    const queues = [...sections.values()].map((q) =>
-      [...q].sort((a, b) => (RANK[a.meta.rule] ?? 9) - (RANK[b.meta.rule] ?? 9))
-    );
 
-    const chosen = [];
-    for (let round = 0; chosen.length < cap; round++) {
-      const avail = queues.filter((q) => q.length > round).map((q) => q[round]);
-      if (!avail.length) break;
-      const need = cap - chosen.length;
-      if (avail.length <= need) {
-        chosen.push(...avail);
+    // every turn becomes an "atom" with a priority number
+    const byPriority = new Map();
+    for (const q of sections.values()) {
+      [...q]
+        .sort((a, b) => (RANK[a[0].meta.rule] ?? 9) - (RANK[b[0].meta.rule] ?? 9))
+        .forEach((conv, r) => {
+          conv.forEach((p, t) => {
+            const d = r + t;
+            if (!byPriority.has(d)) byPriority.set(d, []);
+            byPriority.get(d).push(p);
+          });
+        });
+    }
+
+    // take whole priority levels until the cap; spread the last, partial level evenly
+    let total = 0;
+    for (const d of [...byPriority.keys()].sort((a, b) => a - b)) {
+      const group = byPriority.get(d);
+      const room = cap - total;
+      if (room <= 0) break;
+      if (group.length <= room) {
+        group.forEach((p) => keep.add(p));
+        total += group.length;
       } else {
-        for (let i = 0; i < need; i++) chosen.push(avail[Math.floor((i * avail.length) / need)]);   // spread evenly
+        for (let i = 0; i < room; i++) keep.add(group[Math.floor((i * group.length) / room)]);
+        total += room;
+        break;
       }
     }
-    chosen.forEach((p) => keep.add(p));
-    perPaper.push({ paperId, before: list.length, after: chosen.length });
+    perPaper.push({ paperId, before: list.length, after: total });
   }
 
   return {
