@@ -24,12 +24,15 @@ const splitInfo = $('splitInfo');
 const includeMeta = $('includeMeta');
 const preview = $('preview');
 const useSections = $('useSections');
-const useSentences = $('useSentences');
+const useFacts = $('useFacts');
+const useThreads = $('useThreads');
+const dataFormat = $('dataFormat');
 const balanceOn = $('balanceOn');
 
 const PREVIEW_LIMIT = 20;   // mixed view
 const FILTER_LIMIT = 50;    // when one rule is selected
-const SENTENCE_RULES = new Set(['number', 'definition', 'reason']);
+const FACT_RULES = new Set(['what', 'consequence', 'why', 'quantity']);
+const RULE_ORDER = ['what', 'consequence', 'why', 'quantity', 'abbreviation', 'section', 'abstract', 'followup'];
 
 let rawPairs = [];          // everything the rules produced
 let repairedSections = 0;
@@ -61,7 +64,7 @@ function rebuildFilter() {
     filterSel.appendChild(o);
   };
   opt('mixed', `Mixed sample (${allPairs.length} pairs in the dataset)`);
-  for (const rule of ['number', 'definition', 'reason', 'abbreviation', 'section', 'abstract']) {
+  for (const rule of RULE_ORDER) {
     if (counts[rule]) opt(rule, `${rule} only (${counts[rule]})`);
   }
   if (quality.rejected.length) opt('rejected', `REJECTED by quality checks (${quality.rejected.length})`);
@@ -98,7 +101,11 @@ function download(name, text, mime) {
 function updateNotes() {
   if (!rawPairs.length) { notesEl.textContent = ''; return; }
   const rej = Object.entries(quality.tally).sort((a, b) => b[1] - a[1]);
-  let t = `Quality check: ${rawPairs.length} generated, ${quality.pairs.length} kept, ${quality.rejected.length} rejected` +
+  const threads = new Map();
+  for (const p of allPairs) threads.set(p.meta.threadId, Math.max(threads.get(p.meta.threadId) || 0, p.meta.turn || 1));
+  const multi = [...threads.values()].filter((n) => n > 1).length;
+  let t = `Dataset: ${allPairs.length} answers in ${threads.size} conversations (${multi} with follow-up questions)\n` +
+    `Quality check: ${rawPairs.length} generated, ${quality.pairs.length} kept, ${quality.rejected.length} rejected` +
     (repairedSections ? `, ${repairedSections} sections cleaned (debris, repeated text or cut-off fragments removed)` : '');
   if (rej.length) t += `\n  Rejected: ${rej.map(([k, v]) => `${v}x ${k}`).join(', ')}`;
 
@@ -143,9 +150,10 @@ function saveFile(kind) {
   const list = kind === 'train' ? split.train : split.validation;
   if (!list.length) return;
   const jsonl = fileFormat.value === 'jsonl';
-  const body = jsonl ? toJsonl(list, includeMeta.checked) : toJson(list, includeMeta.checked);
+  const fmtName = dataFormat.value;
+  const body = jsonl ? toJsonl(list, includeMeta.checked, fmtName) : toJson(list, includeMeta.checked, fmtName);
   download(
-    `dataset_${fileCount}papers_${kind === 'train' ? 'train' : 'validation'}_${list.length}pairs.${jsonl ? 'jsonl' : 'json'}`,
+    `dataset_${fileCount}papers_${fmtName}_${kind === 'train' ? 'train' : 'validation'}_${list.length}pairs.${jsonl ? 'jsonl' : 'json'}`,
     body,
     jsonl ? 'application/jsonl' : 'application/json'
   );
@@ -176,8 +184,8 @@ balanceOn.addEventListener('change', () => { if (rawPairs.length) applyBalance()
 // ---------- preview ----------
 // Mixed view: up to 12 sentence-level pairs first, then fill with the rest
 function pickMixed(list) {
-  const sent = list.filter((p) => SENTENCE_RULES.has(p.meta.rule));
-  const rest = list.filter((p) => !SENTENCE_RULES.has(p.meta.rule));
+  const sent = list.filter((p) => FACT_RULES.has(p.meta.rule));
+  const rest = list.filter((p) => !FACT_RULES.has(p.meta.rule));
   const nSent = Math.min(12, sent.length);
   return [...sent.slice(0, nSent), ...rest.slice(0, PREVIEW_LIMIT - nSent)];
 }
@@ -212,6 +220,12 @@ function renderPreview() {
     t.textContent = tag;
     s.append(t, document.createTextNode(pair.input));
     d.appendChild(s);
+    if (pair.history && pair.history.length) {
+      const h = document.createElement('p');
+      h.className = 'hist';
+      h.textContent = 'Earlier in this conversation:\n' + pair.history.map((m) => `${m.role === 'user' ? 'User' : 'Assistant'}: ${m.content}`).join('\n');
+      d.appendChild(h);
+    }
     if (note) {
       const n = document.createElement('p');
       n.className = 'note';
@@ -271,7 +285,7 @@ async function processFile(file, opts) {
 
 async function runBatch(files) {
   const sec = useSections.checked;
-  const opts = { abstract: sec, sections: sec, abbreviations: sec, sentences: useSentences.checked };
+  const opts = { abstract: sec, sections: sec, facts: useFacts.checked, threads: useThreads.checked };
 
   rawPairs = [];
   repairedSections = 0;
@@ -344,7 +358,7 @@ fileInput.addEventListener('change', () => {
   const files = [...fileInput.files].filter((f) => /\.pdf$/i.test(f.name) || f.type === 'application/pdf');
   if (!files.length) return;
   fileInput.value = ''; // lets you pick the same files again with different options
-  if (!useSections.checked && !useSentences.checked) {
+  if (!useSections.checked && !useFacts.checked) {
     setStatus('Tick at least one pair type.', true);
     return;
   }
