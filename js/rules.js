@@ -1,11 +1,13 @@
-// Rule-based pairs: cleaned paper -> { input, output, meta }.
-// No AI. Outputs are always the paper's own text. Pure functions, no DOM.
+// Rule-based data: cleaned paper -> pairs { input, output, history, meta }.
+// No AI. Every answer is built from the paper's own sentences. Pure functions, no DOM.
+//
+// A conversation is stored as one pair per turn. Turn 1 has no history; each follow-up carries the earlier turns in
+// `history` ([{ role, content }, ...]), and all turns share meta.threadId.
 
-import { sentencePairs } from './sentences.js';
 import { repairAnswer, symbolRatio } from './quality.js';
+import { stripCitations } from './sentences.js';
 import { headingPlausible } from './clean.js';
-
-const STOP = new Set(['of', 'the', 'and', 'for', 'in', 'on', 'to', 'a', 'an', 'with', 'by']);
+import { toSentences, composeFacts, sectionConversation, stripGluedTitle } from './compose.js';
 
 // Heading -> section type (first match wins)
 const TYPES = [
@@ -61,6 +63,7 @@ function question(type, title, topic, generic) {
     case 'introduction':
       return `What problem does the paper "${title}" address, and what motivates its approach?`;
     case 'related':
+      if (/^background$/i.test(topic)) return `What background does the paper "${title}" give?`;
       return generic
         ? `What related work does the paper "${title}" review?`
         : `What prior work on ${topic} does the paper "${title}" review?`;
@@ -115,76 +118,18 @@ function sectionQuestion({ type, title, heading, label, usable, generic, ancesto
   }
 }
 
-// Clip text to at most `max` characters, ending on a paragraph or sentence boundary.
+// Clip text to at most `max` characters, ending on a sentence boundary.
 export function clipText(text, max) {
   if (text.length <= max) return text;
-  let cur = '';
-  for (const p of text.split(/\n\n+/)) {
-    if (cur && cur.length + 2 + p.length > max) break;
-    cur = cur ? cur + '\n\n' + p : p;
-    if (cur.length > max) break;
-  }
-  if (cur.length <= max && cur.length >= max * 0.4) return cur;
-
   const slice = text.slice(0, max);
   const cutAt = Math.max(slice.lastIndexOf('. '), slice.lastIndexOf('? '), slice.lastIndexOf('! '));
   return cutAt >= max * 0.4 ? slice.slice(0, cutAt + 1) : slice.replace(/\s+\S*$/, '');
 }
 
-const sentenceCount = (t) => (t.match(/[A-Za-z0-9)\]][.!?]["”’)\]]?(?:\s|$)/g) || []).length;
-
-// ---------- abbreviations ----------
-
-function sentenceAt(text, idx) {
-  const head = text.slice(0, idx);
-  const start = Math.max(head.lastIndexOf('. '), head.lastIndexOf('? '), head.lastIndexOf('! '), head.lastIndexOf('\n\n'));
-  const e = text.slice(idx).search(/[.!?](?:\s|$)/);
-  const end = e === -1 ? text.length : idx + e + 1;
-  return text.slice(start === -1 ? 0 : start + 2, end).trim();
-}
-
-// Finds "Long Name (ABBR)" where the initials of the long name really spell ABBR
-function findAbbreviations(text) {
-  const found = [];
-  const re = /\(([A-Za-z][A-Za-z0-9-]{1,11})\)/g;
-  let m;
-  while ((m = re.exec(text))) {
-    const abbr = m[1];
-    if ((abbr.match(/[A-Z]/g) || []).length < 2) continue;
-    const letters = abbr.replace(/(?<=[A-Z])s$/, '').replace(/[^A-Za-z]/g, '').toLowerCase();
-    if (letters.length < 2) continue;
-
-    const before = text.slice(0, m.index).trimEnd();
-    const tokens = [...before.matchAll(/[^\s-]+/g)].slice(-(letters.length + 4));
-
-    let long = null;
-    for (let k = letters.length; k <= Math.min(tokens.length, letters.length + 3) && !long; k++) {
-      const win = tokens.slice(-k);
-      if (!/^[A-Za-z]/.test(win[0][0])) continue;
-      if (STOP.has(win[0][0].toLowerCase())) continue;
-      if (win.slice(0, -1).some((w) => /[.!?;:]$/.test(w[0]))) continue;
-      const initials = win
-        .map((w) => w[0])
-        .filter((w) => !STOP.has(w.toLowerCase()))
-        .map((w) => w[0].toLowerCase())
-        .join('');
-      if (initials === letters) long = before.slice(win[0].index).trim();
-    }
-    if (!long) continue;
-
-    const sentence = sentenceAt(text, m.index).replace(/\s*\[\d+(?:\s*[,–-]\s*\d+)*\]/g, '').replace(/\s+([,.;:])/g, '$1').trim();
-    if (sentence.length < 40 || sentence.length > 600) continue;
-    if (symbolRatio(sentence) > 0.03) continue;
-    found.push({ abbr, letters, long, sentence });
-  }
-  return found;
-}
-
 // ---------- main ----------
-
+// opts: { abstract, sections, facts, threads }  (all default true)
 export function generateRulePairs(cleaned, cfg, opts = {}) {
-  const o = { abstract: true, sections: true, abbreviations: true, sentences: true, ...opts };
-  const r = cfg.rules;
+  const o = { abstract: true, sections: true, facts: true, threads: true, ...opts };
   const title = cleaned.title || cleaned.paperId.replace(/_+/g, ' ');
   const pairs = [];
   const skipped = [];
@@ -193,14 +138,30 @@ export function generateRulePairs(cleaned, cfg, opts = {}) {
   const stack = [];
   let repaired = 0;
   let index = 0;
+  let threadN = 0;
 
-  const make = (rule, section, sectionIndex, input, output) => {
-    seenInputs.add(input);
-    return {
-      input,
-      output,
-      meta: { stage: 1, rule, section, sectionIndex, paperId: cleaned.paperId, schemaVersion: cfg.schemaVersion },
-    };
+  // one conversation -> one pair per turn, each turn carrying the earlier ones as history
+  const pushConv = (conv, sectionName) => {
+    const threadId = `${cleaned.paperId}#${index}.${++threadN}`;
+    const history = [];
+    conv.turns.forEach((t, k) => {
+      const input = k === 0 ? conv.question : t.q;
+      const meta = {
+        stage: 1,
+        rule: k === 0 ? conv.rule : 'followup',
+        section: sectionName,
+        sectionIndex: index,
+        threadId,
+        turn: k + 1,
+        turns: conv.turns.length,
+        paperId: cleaned.paperId,
+        schemaVersion: cfg.schemaVersion,
+      };
+      if (k > 0) meta.followup = t.kind;
+      pairs.push({ input, output: t.a, history: history.slice(), meta });
+      history.push({ role: 'user', content: input }, { role: 'assistant', content: t.a });
+    });
+    seenInputs.add(conv.question);
   };
 
   for (const raw of cleaned.sections) {
@@ -209,8 +170,8 @@ export function generateRulePairs(cleaned, cfg, opts = {}) {
     const tidy = tidySection(raw);
     if (!tidy) { skipped.push(`${raw.title} (front matter)`); continue; }
 
-    // remove debris, repeated text and cut-off fragments before anything is built from this section
-    const fixed = repairAnswer(tidy.text);
+    // clean first: glued title, citations, debris, repeated text, cut-off fragments
+    const fixed = repairAnswer(stripCitations(stripGluedTitle(tidy.text)));
     if (fixed.changed) repaired++;
     const s = { ...tidy, text: fixed.text };
     if (s.text.length < 100) { skipped.push(`${raw.title} (nothing left after cleanup)`); continue; }
@@ -226,43 +187,33 @@ export function generateRulePairs(cleaned, cfg, opts = {}) {
     const ancestor = [...stack].reverse().find((a) => a.label)?.label || '';
     stack.push({ level: s.level, type, label });
 
+    const sents = toSentences(s.text);
+    const seed = `${cleaned.paperId}|${index}`;
+
     if (own === 'abstract') {
       const q = `Summarize the paper "${title}".`;
-      if (o.abstract && !seenInputs.has(q)) pairs.push(make('abstract', sectionName, index, q, clipText(s.text, r.maxOutputChars)));
+      if (o.abstract && !seenInputs.has(q)) pushConv({ rule: 'abstract', question: q, turns: [{ a: clipText(s.text, cfg.rules.abstractMaxChars) }] }, sectionName);
     } else if (o.sections) {
-      const answer = clipText(s.text, r.maxOutputChars);
-      if (answer.length < r.minSectionChars) {
+      const conv = sectionConversation(sents, cfg.threads, seed, o.threads);
+      const first = conv && conv.turns[0].a;
+      if (!conv || first.length < cfg.threads.minLeadChars) {
         skipped.push(s.title);
-      } else if (symbolRatio(answer) > r.maxSymbolRatio || sentenceCount(answer) < 2) {
+      } else if (symbolRatio(first) > cfg.rules.maxSymbolRatio) {
         skipped.push(`${s.title} (equations or garbled text)`);
       } else {
         const generic = GENERIC.has(stripNumber(s.title).toLowerCase());
-        const q = sectionQuestion({ type, title, heading: s.title, label, usable, generic, ancestor, answer, seen: seenInputs });
-        pairs.push(make('section', sectionName, index, q, answer));
+        const q = sectionQuestion({ type, title, heading: s.title, label, usable, generic, ancestor, answer: first, seen: seenInputs });
+        pushConv({ rule: 'section', question: q, turns: conv.turns }, sectionName);
       }
     }
 
-    if (o.abbreviations) {
-      for (const a of findAbbreviations(s.text)) {
-        if (seenAbbr.has(a.letters)) continue;
-        seenAbbr.add(a.letters);
-        const q = `In the paper "${title}", what does ${a.abbr} stand for?`;
-        if (seenInputs.has(q)) continue;
-        pairs.push(make('abbreviation', sectionName, index, q, `${a.abbr} stands for ${a.long}. In the paper: ${a.sentence}`));
+    if (o.facts) {
+      // fact questions are asked the way a person would ask them, without the paper title
+      const facts = composeFacts(sents, { T: cfg.threads, seed, threads: o.threads, seenAbbr, caps: cfg.facts });
+      for (const c of facts) {
+        if (seenInputs.has(c.question)) continue;
+        pushConv(c, sectionName);
       }
-    }
-
-    if (o.sentences) {
-      pairs.push(...sentencePairs(s, {
-        title,
-        label,
-        sectionLabel: sectionName,
-        sectionIndex: index,
-        paperId: cleaned.paperId,
-        schemaVersion: cfg.schemaVersion,
-        limits: cfg.sentences,
-        seen: seenInputs,
-      }));
     }
   }
 
