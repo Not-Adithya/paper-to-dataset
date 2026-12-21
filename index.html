@@ -48,11 +48,24 @@
     <label class="check"><input type="checkbox" id="includeMeta"> Include metadata (source paper, rule, section)</label>
   </div>
 
+  <div class="checks">
+    <label class="check">Authored examples (.txt)
+      <input type="file" id="authoredFile" accept=".txt,text/plain">
+    </label>
+    <label class="check">Repeat each x
+      <input type="number" id="authoredRepeat" value="3" min="1" max="10" step="1" class="narrow">
+    </label>
+    <label class="check"><input type="checkbox" id="holdOut" checked> Hold out some for testing</label>
+  </div>
+  <p id="authoredInfo"></p>
+
   <p id="splitInfo"></p>
+  <p id="typeInfo"></p>
 
   <div>
     <button id="dlTrain" disabled>Download training file</button>
     <button id="dlVal" disabled>Download validation file</button>
+    <button id="dlHold" disabled>Download held-out test file</button>
   </div>
 
   <div id="preview"></div>
