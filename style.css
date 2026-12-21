@@ -32,3 +32,4 @@ select { padding: 0.25rem; }
 .pair .note { color: var(--err); font-size: 0.85rem; padding-bottom: 0.25rem; }
 .tag { display: inline-block; font-size: 0.7rem; font-weight: 600; padding: 0.05rem 0.5rem; border-radius: 4px; background: var(--accent); color: #fff; margin-right: 0.4rem; text-transform: uppercase; }
 .pair .hist { color: var(--muted); font-size: 0.82rem; border-left: 3px solid var(--line); margin: 0 0.75rem 0.5rem; padding: 0 0 0 0.6rem; }
+#authoredInfo, #typeInfo { white-space: pre-wrap; color: var(--muted); font-size: 0.9rem; margin: 0.25rem 0; }
