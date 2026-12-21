@@ -6,6 +6,7 @@ import { cleanDataset } from './quality.js';
 import { balancePairs } from './balance.js';
 import { toJson, toJsonl } from './export.js';
 import { splitPairs } from './split.js';
+import { parseAuthored, selectHeldOut, authoredPairs } from './authored.js';
 
 const $ = (id) => document.getElementById(id);
 const fileInput = $('pdfFile');
@@ -21,6 +22,12 @@ const dlVal = $('dlVal');
 const valPercent = $('valPercent');
 const fileFormat = $('fileFormat');
 const splitInfo = $('splitInfo');
+const typeInfo = $('typeInfo');
+const authoredFile = $('authoredFile');
+const authoredRepeat = $('authoredRepeat');
+const holdOut = $('holdOut');
+const authoredInfo = $('authoredInfo');
+const dlHold = $('dlHold');
 const includeMeta = $('includeMeta');
 const preview = $('preview');
 const useSections = $('useSections');
@@ -42,6 +49,8 @@ let allPairs = [];          // final dataset = quality-checked and balanced
 let fileCount = 0;
 let stopRequested = false;
 let split = { train: [], validation: [], by: 'none' };
+let heldPairs = [];                // authored examples kept out of training, for testing
+let authored = { name: '', examples: [], errors: [], drafts: 0 };
 
 // ---------- preview filter (created here, so index.html needs no change) ----------
 const filterBar = document.createElement('label');
@@ -128,18 +137,86 @@ const readFraction = () => {
   return Number.isFinite(n) ? Math.min(50, Math.max(0, n)) / 100 : 0.1;
 };
 
+// ---------- authored examples ----------
+function authoredSets() {
+  const copies = Math.min(10, Math.max(1, parseInt(authoredRepeat.value, 10) || 1));
+  const sel = holdOut.checked ? selectHeldOut(authored.examples, 1) : { train: authored.examples, held: [], mode: 'off' };
+  return {
+    copies,
+    mode: sel.mode,
+    nTrain: sel.train.length,
+    nHeld: sel.held.length,
+    trainPairs: authoredPairs(sel.train, copies, CONFIG.schemaVersion, 'train'),
+    heldPairs: authoredPairs(sel.held, 1, CONFIG.schemaVersion, 'heldout'),
+  };
+}
+
+function updateAuthoredInfo() {
+  if (!authored.name) { authoredInfo.textContent = ''; return; }
+  const a = authoredSets();
+  const by = {};
+  authored.examples.forEach((e) => { by[e.type] = (by[e.type] || 0) + 1; });
+  let t = `${authored.name}: ${authored.examples.length} reviewed examples read` +
+    (authored.drafts ? `, ${authored.drafts} draft(s) skipped` : '') +
+    (authored.examples.length ? ` (${Object.entries(by).map(([k, v]) => `${k} ${v}`).join(', ')})` : '');
+  if (authored.examples.length) {
+    t += `\nIn training: ${a.nTrain} examples x ${a.copies} = ${a.trainPairs.length} records.`;
+    t += a.nHeld
+      ? ` Held out for testing: ${a.nHeld} (${a.mode === 'marked' ? 'the ones marked "holdout: yes"' : 'one per type, chosen automatically'}).`
+      : ' Nothing held out.';
+  }
+  if (authored.errors.length) t += `\nNot used (${authored.errors.length}):\n  - ${authored.errors.join('\n  - ')}`;
+  authoredInfo.textContent = t;
+}
+
+authoredFile.addEventListener('change', async () => {
+  const f = authoredFile.files[0];
+  if (!f) return;
+  try {
+    const r = parseAuthored(await f.text());
+    authored = { name: f.name, examples: r.examples, errors: r.errors, drafts: r.drafts };
+  } catch (err) {
+    console.error(err);
+    authored = { name: f.name, examples: [], errors: [`could not read the file: ${err.message}`], drafts: 0 };
+  }
+  updateAuthoredInfo();
+  updateSplit();
+});
+authoredRepeat.addEventListener('input', () => { updateAuthoredInfo(); updateSplit(); });
+holdOut.addEventListener('change', () => { updateAuthoredInfo(); updateSplit(); });
+
 function updateSplit() {
-  if (!allPairs.length) {
+  const a = authored.name ? authoredSets() : { trainPairs: [], heldPairs: [], copies: 1 };
+  heldPairs = a.heldPairs;
+  dlHold.disabled = !heldPairs.length;
+
+  if (!allPairs.length && !a.trainPairs.length) {
+    split = { train: [], validation: [], by: 'none' };
     splitInfo.textContent = '';
+    typeInfo.textContent = '';
     dlTrain.disabled = true;
     dlVal.disabled = true;
     return;
   }
-  split = splitPairs(allPairs, readFraction());
-  const where = { section: 'by section', paper: 'by paper', pair: 'pair by pair', none: '' }[split.by];
-  splitInfo.textContent = split.validation.length
-    ? `Training: ${split.train.length} pairs | Validation: ${split.validation.length} pairs (split ${where}, so the validation text is never in the training file)`
-    : `Training: ${split.train.length} pairs | No validation file (set a share above 0%)`;
+
+  // authored examples all go to training; the validation share comes from the paper-based data only
+  const base = allPairs.length ? splitPairs(allPairs, readFraction()) : { train: [], validation: [], by: 'none' };
+  split = { train: [...base.train, ...a.trainPairs], validation: base.validation, by: base.by };
+
+  const where = { section: 'by section', paper: 'by paper', conversation: 'by conversation', pair: 'pair by pair', none: '' }[split.by];
+  splitInfo.textContent =
+    `Training: ${split.train.length} pairs` + (a.trainPairs.length ? ` (${a.trainPairs.length} authored)` : '') +
+    (split.validation.length
+      ? ` | Validation: ${split.validation.length} pairs (split ${where}, so the validation text is never in the training file)`
+      : ' | No validation file (set a share above 0%)') +
+    (heldPairs.length ? ` | Held-out test examples: ${heldPairs.length}` : '');
+
+  // how many answers of each shape the training file contains
+  const types = {};
+  for (const p of split.train) { const k = p.meta.response_type || 'other'; types[k] = (types[k] || 0) + 1; }
+  typeInfo.textContent = 'Answer types in the training file: ' +
+    Object.entries(types).sort((x, y) => y[1] - x[1]).map(([k, v]) => `${k} ${v}`).join(', ');
+
   dlTrain.disabled = !split.train.length;
   dlVal.disabled = !split.validation.length;
 }
@@ -147,13 +224,14 @@ function updateSplit() {
 valPercent.addEventListener('input', updateSplit);
 
 function saveFile(kind) {
-  const list = kind === 'train' ? split.train : split.validation;
+  const list = kind === 'train' ? split.train : kind === 'heldout' ? heldPairs : split.validation;
   if (!list.length) return;
   const jsonl = fileFormat.value === 'jsonl';
   const fmtName = dataFormat.value;
   const body = jsonl ? toJsonl(list, includeMeta.checked, fmtName) : toJson(list, includeMeta.checked, fmtName);
+  const label = { train: 'train', validation: 'validation', heldout: 'heldout_test' }[kind];
   download(
-    `dataset_${fileCount}papers_${fmtName}_${kind === 'train' ? 'train' : 'validation'}_${list.length}pairs.${jsonl ? 'jsonl' : 'json'}`,
+    `dataset_${fileCount}papers_${fmtName}_${label}_${list.length}pairs.${jsonl ? 'jsonl' : 'json'}`,
     body,
     jsonl ? 'application/jsonl' : 'application/json'
   );
@@ -161,6 +239,7 @@ function saveFile(kind) {
 
 dlTrain.addEventListener('click', () => saveFile('train'));
 dlVal.addEventListener('click', () => saveFile('validation'));
+dlHold.addEventListener('click', () => saveFile('heldout'));
 
 // ---------- finalize: quality checks, then balancing, then everything that depends on them ----------
 function applyBalance() {
