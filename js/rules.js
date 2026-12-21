@@ -21,6 +21,9 @@ const TYPES = [
   ['method', /method|architecture|framework/i],
 ];
 
+// How an answer is shaped, so the dataset's variety can be counted. Rule-based answers are plain prose or one line.
+const RESPONSE_TYPE = { abstract: 'explanatory', section: 'explanatory', what: 'explanatory', consequence: 'explanatory', why: 'explanatory', quantity: 'direct', abbreviation: 'direct' };
+
 // Sections that never belong in technical answers
 const SKIP_SECTION = /^(?:author contributions?|authors.? contributions?|funding|data availability|conflicts? of interest|institutional review|informed consent|acknowledg|supplementary|abbreviations|declarations?|ethics|publisher|disclosure|credit|competing|author information|references|bibliography)/i;
 
@@ -158,6 +161,7 @@ export function generateRulePairs(cleaned, cfg, opts = {}) {
         schemaVersion: cfg.schemaVersion,
       };
       if (k > 0) meta.followup = t.kind;
+      meta.response_type = k === 0 ? (RESPONSE_TYPE[conv.rule] || 'explanatory') : (t.kind === 'abbr' ? 'direct' : 'explanatory');
       pairs.push({ input, output: t.a, history: history.slice(), meta });
       history.push({ role: 'user', content: input }, { role: 'assistant', content: t.a });
     });
